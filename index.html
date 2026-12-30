@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My drone show</title>
+<style>
+  body{margin:0;height:100vh;overflow:hidden;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:center}
+  canvas{width:100vw;height:100vh}
+  #panel{position:fixed;bottom:20px;display:flex;flex-direction:column;gap:10px;background:#1b1533;padding:16px;border-radius:12px;width:270px}
+  input,button{font:inherit;padding:8px;color:inherit;background:#2b2350;border:1px solid #6b5fb0;border-radius:6px}
+  button{cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<div id="panel">
+  <label><input type="checkbox" id="nobg"> Remove background (tick before choosing photo)</label>
+  <label>Your photo <input type="file" id="photo" accept="image/*"></label>
+  <input id="name" placeholder="Your name" maxlength="14">
+  <div id="msg"></div>
+  <button id="go">Start show</button>
+</div>
+<script>
+const c = document.getElementById('c'), x = c.getContext('2d');
+const $ = id => document.getElementById(id);
+const rand = (a, b) => a + Math.random() * (b - a);
+let W = 720, H = 1280, img = null, box, sp, pts = [], drones = [], sparks = [], stars = [], start = null, lastBurst = 0, field = null, still = null, twinkles = [];
+
+function scenery() {
+  stars = Array.from({length: 90}, () => ({x: rand(0, W), y: rand(0, H), s: rand(1, 2), p: rand(0, 6)}));
+}
+
+let cut = null, seg = null;
+
+// Removes the background (AI model, needs internet). The photo stays in your browser.
+async function removeBackground(im) {
+  const k = Math.min(1, 1600 / Math.max(im.width, im.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
+  const o = cv.getContext('2d');
+  o.drawImage(im, 0, 0, cv.width, cv.height);
+  if (!seg) {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FilesetResolver, ImageSegmenter} = await import(base + '/vision_bundle.mjs');
+    seg = await ImageSegmenter.createFromOptions(await FilesetResolver.forVisionTasks(base + '/wasm'), {
+      baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite'},
+      runningMode: 'IMAGE', outputConfidenceMasks: false, outputCategoryMask: true
+    });
+  }
+  // classes: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes
+  const mask = seg.segment(cv).categoryMask;
+  const m = mask.getAsUint8Array(), data = o.getImageData(0, 0, cv.width, cv.height);
+  const cls = (i, j) => m[Math.floor(j * mask.height / cv.height) * mask.width + Math.floor(i * mask.width / cv.width)];
+  let fx0 = cv.width, fy0 = cv.height, fx1 = 0, fy1 = 0;
+  for (let j = 0; j < cv.height; j++) for (let i = 0; i < cv.width; i++)
+    if (cls(i, j) === 3) { fx0 = Math.min(fx0, i); fx1 = Math.max(fx1, i); fy0 = Math.min(fy0, j); fy1 = Math.max(fy1, j); }
+  if (fx1 <= fx0 || fy1 <= fy0) throw new Error('No face found');
+  const fw = fx1 - fx0, fh = fy1 - fy0;
+  // head to chest, so it fills the screen
+  const x0 = Math.max(0, Math.round(fx0 - fw)), x1 = Math.min(cv.width, Math.round(fx1 + fw));
+  const y0 = Math.max(0, Math.round(fy0 - fh * .55)), y1 = Math.min(cv.height, Math.round(fy1 + fh * 1.1));
+  for (let j = 0; j < cv.height; j++) for (let i = 0; i < cv.width; i++) {
+    const k = (j * cv.width + i) * 4, v = cls(i, j);
+    if (v === 0 && $('nobg').checked) data.data[k + 3] = 0;
+  }
+  const crop = d => {
+    const t = document.createElement('canvas'); t.width = cv.width; t.height = cv.height;
+    t.getContext('2d').putImageData(d, 0, 0);
+    const out = document.createElement('canvas'); out.width = x1 - x0; out.height = y1 - y0;
+    out.getContext('2d').drawImage(t, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+    return out;
+  };
+  if (!$('nobg').checked) {                     // full photo, nothing cut
+    cv.face = {x: (fx0 + fx1) / 2 / cv.width, y: (fy0 + fy1) / 2 / cv.height,
+      rx: fw * .75 / cv.width, ry: fh * .8 / cv.height};
+    return cv;
+  }
+  const out = crop(data);
+  out.face = {x: ((fx0 + fx1) / 2 - x0) / out.width, y: ((fy0 + fy1) / 2 - y0) / out.height,
+    rx: fw * .75 / out.width, ry: fh * .8 / out.height};
+  return out;
+}
+
+function setup() {
+  const dpr = window.devicePixelRatio || 1;
+  W = c.width = innerWidth * dpr;
+  H = c.height = innerHeight * dpr;
+  const s = Math.min(W * .98 / cut.width, H * .86 / cut.height);
+  const w = cut.width * s, h = cut.height * s, left = (W - w) / 2, top = H * .01 + (H * .86 - h) / 2;
+
+  const sp = H / 190, fine = sp;
+  const cols = Math.floor(w / fine), rows = Math.floor(h / fine);
+  const off = document.createElement('canvas');
+  off.width = cols; off.height = rows;
+  const o = off.getContext('2d');
+  o.imageSmoothingQuality = 'high';
+  o.filter = 'contrast(1.2) saturate(1.1)';
+  o.drawImage(cut, 0, 0, cols, rows);
+  const d = o.getImageData(0, 0, cols, rows).data;
+  // sharpen: push each pixel away from its neighbours' average
+  const raw = d.slice();
+  for (let j = 1; j < rows - 1; j++) for (let i = 1; i < cols - 1; i++) {
+    const k = (j * cols + i) * 4;
+    for (let n = 0; n < 3; n++)
+      d[k+n] = raw[k+n] * 1.8 - (raw[k+n-4] + raw[k+n+4] + raw[k+n-cols*4] + raw[k+n+cols*4]) * .2;
+  }
+  // stretch contrast so eyes, nose and lips stand out
+  const lum = k => d[k] * .3 + d[k+1] * .59 + d[k+2] * .11;
+  const all = [];
+  const fc = cut.face;
+  for (let k = 0; k < cols * rows * 4; k += 4) {
+    const u = (k / 4 % cols) / cols, v = Math.floor(k / 4 / cols) / rows;
+    if (d[k+3] >= 128 && ((u - fc.x) / fc.rx) ** 2 + ((v - fc.y) / fc.ry) ** 2 < 1) all.push(lum(k));
+  }
+  all.sort((a, b) => a - b);
+  const lo = all[Math.floor(all.length * .03)], hi = all[Math.floor(all.length * .97)];
+  pts = [];
+  const f = cut.face;
+  for (const gap of [sp]) {
+    const rowH = gap * .866;
+    for (let j = 0; j * rowH < h; j++) for (let i = 0; i * gap < w; i++) {
+      const u = i * gap + (j % 2) * gap / 2, v = j * rowH;
+      const k = (Math.min(rows - 1, Math.floor(v / fine)) * cols + Math.min(cols - 1, Math.floor(u / fine))) * 4;
+      if (d[k+3] < 128) continue;
+      const l = Math.max(0, Math.min(1, (lum(k) - lo) / (hi - lo || 1)));
+      const glow = c => Math.round(Math.min(255, c * .85 + 60) * (.6 + l * .45));
+      pts.push({x: left + u, y: top + v, r: gap * (.27 + .22 * l),
+        color: `rgb(${glow(d[k])},${glow(d[k+1])},${glow(d[k+2])})`});
+    }
+  }
+
+  // dim dots on the rest of the screen
+  field = document.createElement('canvas'); field.width = W; field.height = H;
+  const fx = field.getContext('2d');
+  fx.fillStyle = 'rgba(200,190,220,.13)';
+  for (let j = 0; j * sp * .866 < H; j++) for (let i = 0; i * sp < W; i++) {
+    const px = i * sp + (j % 2) * sp / 2, py = j * sp * .866;
+    if (px < left || px > left + w || py < top || py > top + h)
+      fx.fillRect(px, py, sp * .45, sp * .45);
+  }
+  twinkles = Array.from({length: 70}, () => ({x: rand(0, W), y: rand(0, H), p: rand(0, 6.3), v: rand(250, 600)}));
+  still = null;
+  const name = $('name').value.trim().toUpperCase();   // name made of drones
+  if (name) {
+    const t = document.createElement('canvas');
+    t.width = W; t.height = Math.ceil(H * .12);
+    const tx = t.getContext('2d');
+    tx.font = `700 ${H * .085}px system-ui`;
+    tx.textAlign = 'center'; tx.textBaseline = 'middle'; tx.fillStyle = '#fff';
+    tx.fillText(name, W / 2, t.height / 2, W * .9);
+    const a = tx.getImageData(0, 0, t.width, t.height).data, g = Math.max(3, Math.round(H / 150));
+    for (let j = 0; j < t.height; j += g) for (let i = 0; i < t.width; i += g)
+      if (a[(j * t.width + i) * 4 + 3] > 128) pts.push({x: i, y: H * .88 + j, r: g * .38, color: '#ffe3c4'});
+  }
+  scenery();
+}
+
+$('photo').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  start = null; cut = null;
+  $('msg').textContent = 'Removing background...';
+  const im = new Image();
+  im.src = URL.createObjectURL(file);
+  await im.decode();
+  try { cut = await removeBackground(im); $('msg').textContent = 'Ready'; }
+  catch (err) { console.error(err); $('msg').textContent = 'Could not find the face. Check internet or try another photo'; }
+};
+
+$('go').onclick = async () => {
+  if (!cut) { alert('Choose a photo and wait for Ready'); return; }
+  $('panel').style.display = 'none';
+  setTimeout(() => {
+    setup();
+    drones = pts.map(() => ({x: rand(0, W), y: rand(H, H * 1.4), v: rand(.04, .09)}));
+    sparks = [];
+    start = performance.now();
+  }, 600);
+};
+c.onclick = () => $('panel').style.display = 'flex';
+
+function burst() {
+  const bx = rand(W * .1, W * .9), by = rand(H * .08, H * .35), hue = rand(0, 360);
+  for (let i = 0; i < 90; i++) {
+    const a = rand(0, 6.283), v = rand(1, 6);
+    sparks.push({x: bx, y: by, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, hue});
+  }
+}
+
+function dot(px, py, r, color) {
+  x.fillStyle = color;
+  x.beginPath(); x.arc(px, py, r, 0, 6.283); x.fill();
+}
+
+function frame(now) {
+  x.fillStyle = '#04020b'; x.fillRect(0, 0, W, H);
+  stars.forEach(s => {
+    x.fillStyle = `rgba(255,255,255,${.2 + .15 * Math.sin(now / 600 + s.p)})`;
+    x.fillRect(s.x, s.y, s.s, s.s);
+  });
+  sparks = sparks.filter(s => s.life > 0);
+  sparks.forEach(s => {
+    s.x += s.vx; s.y += s.vy; s.vx *= .98; s.vy = s.vy * .98 + .05; s.life -= .012;
+    dot(s.x, s.y, 2, `hsla(${s.hue},100%,70%,${s.life})`);
+  });
+
+  if (start !== null) {
+    const t = (now - start) / 1000;
+    const portrait = t > 4.5;
+    const R = Math.min(W, H) * .36, n = 2600;    // drones visible in the globe
+    const step = Math.max(1, Math.floor(drones.length / n));
+    const count = Math.ceil(drones.length / step);
+    if (portrait) { x.globalAlpha = Math.min(1, (t - 4.5) / 2); x.drawImage(field, 0, 0); x.globalAlpha = 1; }
+    if (still) x.drawImage(still, 0, 0);
+    else drones.forEach((p, i) => {
+      const inGlobe = i % step === 0;
+      const k = 1 - 2 * (i / step + .5) / count, r = Math.sqrt(Math.max(0, 1 - k * k));
+      const a = (i / step) * 2.39996 + t * .5, z = Math.sin(a) * r;
+      const tx = portrait ? pts[i].x : W / 2 + Math.cos(a) * r * R;
+      const ty = portrait ? pts[i].y : H / 2 + k * R;
+      p.x += (tx - p.x) * (portrait ? p.v : .12);
+      p.y += (ty - p.y) * (portrait ? p.v : .12);
+      if (portrait) {
+        x.fillStyle = pts[i].color; x.fillRect(p.x - pts[i].r, p.y - pts[i].r, pts[i].r * 1.8, pts[i].r * 1.8);
+      } else if (inGlobe) {
+        dot(p.x, p.y, H / 640 * (2 + z * .8), `rgba(255,${200 - Math.round((k + 1) * 25)},225,${.55 + z * .4})`);
+      }
+    });
+    if (t > 11 && !still) {
+      still = document.createElement('canvas'); still.width = W; still.height = H;
+      const sx = still.getContext('2d');
+      pts.forEach(p => { sx.fillStyle = p.color; sx.beginPath(); sx.arc(p.x, p.y, p.r, 0, 6.283); sx.fill(); });
+    }
+    if (portrait) twinkles.forEach(k => {          // small sparkles
+      const a = Math.max(0, Math.sin(now / k.v + k.p)) ** 8;
+      const z = H / 220;
+      x.fillStyle = `rgba(255,245,225,${a * .85})`;
+      x.fillRect(k.x - z, k.y, z * 2 + 1, 1); x.fillRect(k.x, k.y - z, 1, z * 2 + 1);
+    });
+  }
+  requestAnimationFrame(frame);
+}
+scenery();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
